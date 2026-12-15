@@ -9,6 +9,7 @@ use HektaPay\GooglePlay\PlayPurchaseVerifier;
 use HektaPay\GooglePlay\PubSubJwtVerifier;
 use HektaPay\GooglePlay\ServiceAccountAuth;
 use HektaPay\GooglePlay\TokenVault;
+use HektaPay\Drivers\PesapalDriver;
 
 /** Scripted transport: each queued response is returned once, in order. */
 final class ScriptedTransport implements HttpTransport
@@ -49,6 +50,14 @@ T::test('verifier accepts a purchased product bound to the invoice', function ()
     T::same('GPA.1111-2222-3333-44444', $result['order_id']);
     T::same('UG', $result['region_code']);
     T::false($result['is_test']);
+});
+
+T::test('Pesapal distinguishes reversals from pre-payment cancellation', function (): void {
+    $driver = new PesapalDriver('https://sandbox.example/api/', 'key', 'secret', 'ipn');
+    T::same('cancelled', $driver->mapStatus('REVERSED'));
+    T::same('cancelled', $driver->mapStatus('REFUNDED'));
+    T::same('cancelled', $driver->mapStatus('CANCELLED'));
+    T::same('cancelled', $driver->mapStatus('VOIDED'));
 });
 
 T::test('verifier accepts the profile id as the invoice binding', function () use ($expected): void {

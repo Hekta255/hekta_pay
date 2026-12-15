@@ -71,7 +71,7 @@ final class PesapalDriver implements PaymentDriverInterface
         return match (strtoupper(trim($gatewayStatus))) {
             'COMPLETED', 'SUCCESSFUL' => 'completed',
             'FAILED', 'DECLINED' => 'failed',
-            'CANCELLED', 'REVERSED', 'VOIDED' => 'cancelled',
+            'CANCELLED', 'REVERSED', 'REFUNDED', 'VOIDED' => 'cancelled',
             default => 'pending',
         };
     }

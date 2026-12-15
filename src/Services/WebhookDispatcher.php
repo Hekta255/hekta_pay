@@ -16,9 +16,10 @@ final class WebhookDispatcher
         $this->db = $db;
     }
 
-    public function dispatch(array $invoice, array $credential, string $event): array
+    public function dispatch(array $invoice, array $credential, string $event, ?array $gatewayStatus = null): array
     {
         $eventId = self::uuid();
+        $metadata = $invoice['metadata'] ? json_decode((string) $invoice['metadata'], true) : null;
         $payload = [
             'event_id' => $eventId,
             'event' => $event,
@@ -32,9 +33,18 @@ final class WebhookDispatcher
             'invoice_type' => $invoice['invoice_type'] ?? null,
             'billing_period' => $invoice['billing_period'] ?? null,
             'subscription_term_months' => isset($invoice['subscription_term_months']) ? (int) $invoice['subscription_term_months'] : null,
-            'metadata' => $invoice['metadata'] ? json_decode($invoice['metadata'], true) : null,
+            'metadata' => $metadata,
             'timestamp' => gmdate('c'),
         ];
+        if (($invoice['app_id'] ?? null) === 'hekta_wallet_topups'
+            && is_array($metadata)
+            && ($metadata['purpose'] ?? null) === 'wallet_topup') {
+            $settled = ($invoice['gateway'] ?? null) === 'pesapal' && $event === 'payment.completed';
+            $transactionId = $gatewayStatus['transaction_id'] ?? $invoice['gateway_order_id'] ?? null;
+            $payload['settled'] = $settled;
+            $payload['withdrawable'] = $settled && !empty($credential['wallet_withdrawable_confirmed']);
+            $payload['provider_transaction_id'] = is_scalar($transactionId) ? (string) $transactionId : null;
+        }
         $body = json_encode($payload, JSON_THROW_ON_ERROR);
         $timestamp = gmdate('c');
         $headers = [

@@ -12,6 +12,8 @@ $pass = getenv('DB_PASS') ?: '';
 $appliedChecks = [
     '20260923_add_invoice_environment.sql' => "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'hekta_invoices' AND COLUMN_NAME = 'environment'",
     '20261101_hekta_pay_refunded_status.sql' => "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'hekta_invoices' AND COLUMN_NAME = 'refunded_at'",
+    '20261215_wallet_invoice_idempotency.sql' => "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'hekta_invoices' AND COLUMN_NAME = 'idempotency_key_hash'",
+    '20261216_wallet_withdrawable_confirmation.sql' => "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'hekta_app_credentials' AND COLUMN_NAME = 'wallet_withdrawable_confirmed'",
 ];
 
 try {
@@ -22,6 +24,8 @@ try {
         '20261101_hekta_pay_google_play_tables.sql',
         '20261101_hekta_pay_refunded_status.sql',
         '20261101_hekta_pay_enforce_allowed_gateways.sql',
+        '20261215_wallet_invoice_idempotency.sql',
+        '20261216_wallet_withdrawable_confirmation.sql',
     ];
     foreach ($migrations as $migration) {
         $path = __DIR__ . DIRECTORY_SEPARATOR . $migration;

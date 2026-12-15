@@ -11,6 +11,7 @@ use HektaPay\GooglePlay\PlayProductCatalog;
 use HektaPay\GooglePlay\PubSubJwtVerifier;
 use HektaPay\GooglePlay\ServiceAccountAuth;
 use HektaPay\GooglePlay\TokenVault;
+use HektaPay\Payment\PaymentDriverInterface;
 use HektaPay\Payment\PaymentOrchestrator;
 use HektaPay\Services\WebhookDispatcher;
 
@@ -55,6 +56,47 @@ final class FakeGoogle implements HttpTransport
     }
 }
 
+final class FakePesapal implements PaymentDriverInterface
+{
+    public int $createCalls = 0;
+    public bool $failCreate = false;
+    public string $status = 'COMPLETED';
+    public array $statuses = [];
+
+    public function createOrder(array $data): array
+    {
+        $this->createCalls++;
+        if ($this->failCreate) {
+            throw new RuntimeException('Simulated ambiguous gateway timeout.');
+        }
+        return [
+            'gateway_order_id' => 'pesapal-order-' . $data['invoice_id'],
+            'payment_url' => 'https://sandbox.pesapal.example/checkout/' . $data['invoice_id'],
+        ];
+    }
+
+    public function checkStatus(string $gatewayOrderId): array
+    {
+        $status = $this->statuses[$gatewayOrderId] ?? $this->status;
+        return [
+            'status' => $status,
+            'payment_method' => 'mobile_money',
+            'transaction_id' => 'pesapal-tx-' . $gatewayOrderId,
+            'raw' => ['status' => $status],
+        ];
+    }
+
+    public function mapStatus(string $gatewayStatus): string
+    {
+        return match (strtoupper(trim($gatewayStatus))) {
+            'COMPLETED', 'SUCCESSFUL' => 'completed',
+            'FAILED', 'DECLINED' => 'failed',
+            'CANCELLED', 'REVERSED', 'REFUNDED', 'VOIDED' => 'cancelled',
+            default => 'pending',
+        };
+    }
+}
+
 final class FlowContext
 {
     public PDO $db;
@@ -62,6 +104,7 @@ final class FlowContext
     public FakeGoogle $google;
     public PaymentOrchestrator $orchestrator;
     public GooglePlayService $service;
+    public FakePesapal $pesapal;
     public string $stateDir;
     public int $port;
     /** @var resource|null */
@@ -181,7 +224,10 @@ function flow_context(): ?FlowContext
         throw new RuntimeException("Migrations failed:\n" . $output);
     }
     $second = (string) shell_exec($runner);
-    if (strpos($second, 'FAILED') !== false || strpos($second, 'Skipping 20261101_hekta_pay_refunded_status.sql') === false) {
+    if (strpos($second, 'FAILED') !== false
+        || strpos($second, 'Skipping 20261101_hekta_pay_refunded_status.sql') === false
+        || strpos($second, 'Skipping 20261215_wallet_invoice_idempotency.sql') === false
+        || strpos($second, 'Skipping 20261216_wallet_withdrawable_confirmation.sql') === false) {
         throw new RuntimeException("Migrations are not re-runnable:\n" . $second);
     }
 
@@ -212,11 +258,17 @@ function flow_context(): ?FlowContext
     $webhookUrl = 'http://127.0.0.1:' . $ctx->port . '/webhook';
     $insert->execute(['com.sebuleni.nafdex', $hash, 'NafDex', 'ops@example.com', json_encode(['pesapal', 'google_play']), $webhookUrl, 'whsec_test']);
     $insert->execute(['com.pesapal.only', $hash, 'Legacy', 'ops@example.com', null, $webhookUrl, 'whsec_test']);
+    $insert->execute(['hekta_wallet_topups', $hash, 'Hekta Wallet', 'ops@example.com', json_encode(['pesapal']), $webhookUrl, 'whsec_wallet_test']);
 
     $ctx->keys = test_rsa_key();
     $ctx->google = new FakeGoogle();
     $auth = new ServiceAccountAuth(['client_email' => 'svc@x', 'private_key' => $ctx->keys['private']], $ctx->google);
-    $ctx->orchestrator = new PaymentOrchestrator($ctx->db, new WebhookDispatcher($ctx->db));
+    $ctx->pesapal = new FakePesapal();
+    $ctx->orchestrator = new PaymentOrchestrator(
+        $ctx->db,
+        new WebhookDispatcher($ctx->db),
+        static fn() => $ctx->pesapal,
+    );
     $ctx->service = new GooglePlayService(
         $ctx->db,
         new PlayApiClient($auth, $ctx->google, static function (int $ms): void {}),
@@ -237,6 +289,7 @@ function flow_context(): ?FlowContext
         }
         @rmdir($ctx->stateDir);
     });
+
     return $context = $ctx;
 }
 
@@ -247,11 +300,109 @@ function flow_test(string $name, callable $fn): void
         if ($ctx === null) {
             return;
         }
+        $ctx->pesapal = new FakePesapal();
         $fn($ctx);
     });
 }
 
+flow_test('Pesapal idempotency returns one invoice, rejects changed payloads, and scopes lookup by app', function (FlowContext $ctx): void {
+    $request = [
+        'tenant_id' => 'wallet-owner-1',
+        'amount' => 10000,
+        'currency' => 'TZS',
+        'gateway' => 'pesapal',
+        'environment' => 'test',
+        'invoice_type' => 'one_time',
+        'metadata' => ['purpose' => 'wallet_topup', 'wallet_topup_id' => 'topup-1'],
+    ];
+    $first = $ctx->orchestrator->initialize('hekta_wallet_topups', $request, 'wallet-key-1');
+    $equivalentRequest = $request;
+    $equivalentRequest['metadata'] = ['wallet_topup_id' => 'topup-1', 'purpose' => 'wallet_topup'];
+    $replay = $ctx->orchestrator->initialize('hekta_wallet_topups', $equivalentRequest, 'wallet-key-1');
+
+    T::same($first['invoice']['id'], $replay['invoice']['id']);
+    T::same(true, $replay['idempotent_replay']);
+    T::same(1, $ctx->pesapal->createCalls);
+    T::same($first['invoice']['id'], $ctx->orchestrator->lookupByReference('hekta_wallet_topups', 'wallet-key-1')['invoice']['id']);
+    T::throws(HektaPay\Payment\IdempotencyConflictException::class, function () use ($ctx, $request): void {
+        $request['amount'] = 12000;
+        $ctx->orchestrator->initialize('hekta_wallet_topups', $request, 'wallet-key-1');
+    });
+
+    $otherApp = $ctx->orchestrator->initialize('com.pesapal.only', array_replace($request, ['tenant_id' => 'other-owner']), 'wallet-key-1');
+    T::true($otherApp['invoice']['id'] !== $first['invoice']['id']);
+    T::same(2, $ctx->pesapal->createCalls);
+});
+
+flow_test('ambiguous gateway timeout remains unknown and is never resubmitted on retry', function (FlowContext $ctx): void {
+    $ctx->pesapal->failCreate = true;
+    $request = [
+        'tenant_id' => 'wallet-owner-2',
+        'amount' => 5000,
+        'currency' => 'TZS',
+        'gateway' => 'pesapal',
+        'metadata' => ['purpose' => 'wallet_topup', 'wallet_topup_id' => 'topup-timeout'],
+    ];
+    T::throws(RuntimeException::class, fn() => $ctx->orchestrator->initialize('hekta_wallet_topups', $request, 'wallet-key-timeout'));
+    $retry = $ctx->orchestrator->initialize('hekta_wallet_topups', $request, 'wallet-key-timeout');
+
+    T::same(1, $ctx->pesapal->createCalls);
+    T::same('unknown', $retry['initiation_status']);
+    T::same(null, $retry['payment']['url']);
+    T::false(array_key_exists('request_fingerprint', $retry['invoice']));
+    T::false(array_key_exists('idempotency_key_hash', $retry['invoice']));
+    T::same('unknown', $ctx->orchestrator->lookupByReference('hekta_wallet_topups', 'wallet-key-timeout')['initiation_status']);
+});
+
+flow_test('Wallet callbacks expose gated settlement fields without changing NafDex payloads', function (FlowContext $ctx): void {
+    $request = [
+        'tenant_id' => 'wallet-owner-3',
+        'amount' => 10000,
+        'currency' => 'TZS',
+        'gateway' => 'pesapal',
+        'metadata' => ['purpose' => 'wallet_topup', 'wallet_topup_id' => 'topup-fields'],
+    ];
+    $invoice = $ctx->orchestrator->initialize('hekta_wallet_topups', $request, 'wallet-key-fields')['invoice'];
+    $ctx->orchestrator->status('hekta_wallet_topups', $invoice['id']);
+    $hook = $ctx->webhooksFor($invoice['id'], 'payment.completed')[0]['body'];
+    T::same(true, $hook['settled']);
+    T::same(false, $hook['withdrawable']);
+    T::true(strpos($hook['provider_transaction_id'], 'pesapal-tx-') === 0);
+
+    $ctx->db->exec("UPDATE hekta_app_credentials SET wallet_withdrawable_confirmed = 1 WHERE app_id = 'hekta_wallet_topups'");
+    $request['metadata']['wallet_topup_id'] = 'topup-approved';
+    $invoiceApproved = $ctx->orchestrator->initialize('hekta_wallet_topups', $request, 'wallet-key-approved')['invoice'];
+    $ctx->orchestrator->status('hekta_wallet_topups', $invoiceApproved['id']);
+    $approvedHook = $ctx->webhooksFor($invoiceApproved['id'], 'payment.completed')[0]['body'];
+    T::same(true, $approvedHook['settled']);
+    T::same(true, $approvedHook['withdrawable']);
+});
+
+flow_test('Wallet reversal reconciliation is dry-run by default and emits one refund event when applied', function (FlowContext $ctx): void {
+    $ctx->db->exec("UPDATE hekta_app_credentials SET wallet_withdrawable_confirmed = 1 WHERE app_id = 'hekta_wallet_topups'");
+    $invoice = $ctx->orchestrator->initialize('hekta_wallet_topups', [
+        'tenant_id' => 'wallet-owner-refund',
+        'amount' => 10000,
+        'currency' => 'TZS',
+        'gateway' => 'pesapal',
+        'metadata' => ['purpose' => 'wallet_topup', 'wallet_topup_id' => 'topup-refund'],
+    ], 'wallet-key-refund')['invoice'];
+    $ctx->orchestrator->status('hekta_wallet_topups', $invoice['id']);
+    $ctx->pesapal->statuses[$invoice['gateway_order_id']] = 'REVERSED';
+
+    $dryRun = $ctx->orchestrator->reconcileWalletPayments(10, false);
+    T::same(1, $dryRun['refund_candidates']);
+    T::same('completed', $ctx->invoice($invoice['id'])['status']);
+    $applied = $ctx->orchestrator->reconcileWalletPayments(10, true);
+    T::same(1, $applied['refunds_applied']);
+    T::same('refunded', $ctx->invoice($invoice['id'])['status']);
+    T::same(1, count($ctx->webhooksFor($invoice['id'], 'payment.refunded')));
+    T::same(0, $ctx->orchestrator->reconcileWalletPayments(10, true)['refund_candidates']);
+});
+
 flow_test('migrations seed the NafDex catalog and populate allowed gateways', function (FlowContext $ctx): void {
+    $withdrawableDefault = $ctx->db->query("SELECT COLUMN_DEFAULT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'hekta_app_credentials' AND COLUMN_NAME = 'wallet_withdrawable_confirmed'")->fetchColumn();
+    T::same('0', (string) $withdrawableDefault);
     $ctx->db->exec("INSERT INTO hekta_google_play_products (app_id, package_name, product_id, plan_id, term_months, billing_period, amount, currency) VALUES ('com.hekta.nafdex', 'com.sebuleni.nafdex', 'stale_test_row', 'essential', 1, 'monthly', 1.9900, 'USD')");
     $ctx->db->exec((string) file_get_contents(__DIR__ . '/../../database/migrations/20261101_hekta_pay_google_play_tables.sql'));
     $products = $ctx->q('SELECT app_id, product_id, term_months, amount, plan_id, package_name FROM hekta_google_play_products ORDER BY term_months');
@@ -320,6 +471,8 @@ flow_test('verify completes the invoice, sends one signed webhook, and consumes 
     T::same(12, $hooks[0]['body']['metadata']['business_data']['subscription_term_months']);
     $signature = 'sha256=' . hash_hmac('sha256', $hooks[0]['headers']['HTTP_X_HEKTA_TIMESTAMP'] . json_encode($hooks[0]['body']), 'whsec_test');
     T::true(strlen($hooks[0]['headers']['HTTP_X_HEKTA_SIGNATURE']) === strlen($signature));
+    T::false(array_key_exists('settled', $hooks[0]['body']), 'NafDex webhook payload remains unchanged');
+    T::false(array_key_exists('withdrawable', $hooks[0]['body']), 'NafDex webhook payload remains unchanged');
     T::same(1, count($ctx->q('SELECT * FROM hekta_transactions WHERE invoice_id = ?', [$invoice['id']])));
 });
 

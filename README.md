@@ -6,7 +6,7 @@ Central payment API for Hekta ecosystem applications.
 
 1. Create the `hekta_pay` MySQL database.
 2. Copy `.env.example` to the runtime environment and set database, Pesapal, and app credentials.
-3. Run `php database/migrations/run_all_migrations.php`.
+3. Run `php database/migrations/run_all_migrations.php` to apply the core schema and any pending compatibility migrations.
 4. Generate an app secret and store its password hash in `hekta_app_credentials`:
 
 ```php
@@ -16,6 +16,10 @@ password_hash('your-secret', PASSWORD_DEFAULT)
 5. Serve `public/` as the web root. `public/index.php` uses Composer autoloading when available and the bundled PSR-4 fallback otherwise.
 
 Payment API authentication uses `X-App-ID` and `X-App-Secret`. Gateway IPNs use `/api/ipn/{gateway}`. Outgoing app callbacks include `X-Hekta-Event-Id`, `X-Hekta-Timestamp`, and `X-Hekta-Signature`.
+
+PesaPal invoice initialization optionally accepts `Idempotency-Key`. It is scoped per app ID; retries with the same request return the original invoice, while reusing the key with a different request returns HTTP 409. Recover a server-created invoice after a lost response with authenticated `GET /api/payment/lookup?reference=<Idempotency-Key>`. This optional behavior does not change requests that omit the header. Google Play has its own purchase-token replay protection and does not accept this header.
+
+Wallet top-ups are explicitly tagged with `metadata.purpose=wallet_topup`. Only those callbacks include `settled`, `withdrawable`, and `provider_transaction_id`. The app credential field `wallet_withdrawable_confirmed` defaults to false and must not be enabled until the actual merchant funds availability and payout route are verified. Non-Wallet webhook payloads remain unchanged. PesaPal reversal recovery is documented in [wallet_catchups.md](./wallet_catchups.md); the reconciliation command defaults to dry-run and is scoped to Wallet-tagged invoices.
 
 ### Webhook retry worker
 

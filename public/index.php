@@ -32,13 +32,16 @@ use HektaPay\Database\Connection;
 use HektaPay\GooglePlay\GooglePlayException;
 use HektaPay\GooglePlay\GooglePlayFactory;
 use HektaPay\GooglePlay\ServiceAccountAuth;
+use HektaPay\Payment\IdempotencyConflictException;
+use HektaPay\Payment\InvalidIdempotencyKeyException;
+use HektaPay\Payment\InvoiceLookupNotFoundException;
 use HektaPay\Payment\PaymentOrchestrator;
 use HektaPay\Services\WebhookDispatcher;
 
 Connection::loadEnvironment();
 
 header('Access-Control-Allow-Origin: *');
-header('Access-Control-Allow-Headers: Content-Type, X-App-ID, X-App-Secret');
+header('Access-Control-Allow-Headers: Content-Type, X-App-ID, X-App-Secret, Idempotency-Key');
 header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
     http_response_code(204);
@@ -104,7 +107,11 @@ try {
     }
 
     if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($path === 'api/payment/initialize' || $path === 'api/v1/api/payment/initialize')) {
-        respond($orchestrator->initialize($appId, $input));
+        $idempotencyKey = isset($_SERVER['HTTP_IDEMPOTENCY_KEY']) ? (string) $_SERVER['HTTP_IDEMPOTENCY_KEY'] : null;
+        respond($orchestrator->initialize($appId, $input, $idempotencyKey));
+    }
+    if ($_SERVER['REQUEST_METHOD'] === 'GET' && preg_match('#^(?:api/v1/)?api/payment/lookup$#', $path)) {
+        respond($orchestrator->lookupByReference($appId, (string) ($_GET['reference'] ?? '')));
     }
     if ($_SERVER['REQUEST_METHOD'] === 'POST' && preg_match('#^(?:api/v1/)?api/payment/([^/]+)/initialize$#', $path, $matches)) {
         respond($orchestrator->initializeExisting($appId, $matches[1]));
@@ -128,6 +135,12 @@ try {
 } catch (GooglePlayException $error) {
     error_log('[hekta-pay] google-play ' . $error->errorCode() . ': ' . $error->getMessage());
     respond(['success' => false, 'error' => ['code' => $error->errorCode(), 'message' => $error->getMessage()]], $error->httpStatus());
+} catch (IdempotencyConflictException $error) {
+    respond(['success' => false, 'error' => ['code' => 'IDEMPOTENCY_CONFLICT', 'message' => $error->getMessage()]], 409);
+} catch (InvalidIdempotencyKeyException $error) {
+    respond(['success' => false, 'error' => ['code' => 'INVALID_IDEMPOTENCY_KEY', 'message' => $error->getMessage()]], 400);
+} catch (InvoiceLookupNotFoundException $error) {
+    respond(['success' => false, 'error' => ['code' => 'INVOICE_NOT_FOUND', 'message' => $error->getMessage()]], 404);
 } catch (Throwable $error) {
     error_log('[hekta-pay] ' . $error->getMessage());
     respond(['success' => false, 'error' => ['code' => 'PAYMENT_ERROR', 'message' => $error->getMessage()]], 500);
