@@ -61,6 +61,11 @@ if ($path === 'src' || strpos($path, 'src/') === 0) {
     respond(['success' => false, 'error' => ['code' => 'FORBIDDEN', 'message' => 'Application source paths are not public.']], 403);
 }
 
+if (in_array($_SERVER['REQUEST_METHOD'], ['GET', 'HEAD'], true) && $path === '') {
+    header('Location: https://account.sebuleni.com/account/', true, 302);
+    exit;
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'GET' && $path === 'health') {
     respond([
         'success' => true,

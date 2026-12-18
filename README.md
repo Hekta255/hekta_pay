@@ -17,6 +17,8 @@ password_hash('your-secret', PASSWORD_DEFAULT)
 
 Payment API authentication uses `X-App-ID` and `X-App-Secret`. Gateway IPNs use `/api/ipn/{gateway}`. Outgoing app callbacks include `X-Hekta-Event-Id`, `X-Hekta-Timestamp`, and `X-Hekta-Signature`.
 
+Browser visits to `https://pay.sebuleni.com/` redirect to the Hekta Account Center at `https://account.sebuleni.com/account/`. API, health, IPN, and payment-callback routes remain on Hekta Pay.
+
 PesaPal invoice initialization optionally accepts `Idempotency-Key`. It is scoped per app ID; retries with the same request return the original invoice, while reusing the key with a different request returns HTTP 409. Recover a server-created invoice after a lost response with authenticated `GET /api/payment/lookup?reference=<Idempotency-Key>`. This optional behavior does not change requests that omit the header. Google Play has its own purchase-token replay protection and does not accept this header.
 
 Wallet top-ups are explicitly tagged with `metadata.purpose=wallet_topup`. Only those callbacks include `settled`, `withdrawable`, and `provider_transaction_id`. The app credential field `wallet_withdrawable_confirmed` defaults to false and must not be enabled until the actual merchant funds availability and payout route are verified. Non-Wallet webhook payloads remain unchanged. PesaPal reversal recovery is documented in [wallet_catchups.md](./wallet_catchups.md); the reconciliation command defaults to dry-run and is scoped to Wallet-tagged invoices.
